@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=45", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "awstream"
+version = "0.1.0"
+description = "Dual-stream producer for YouTube Live + Discord: OBS WebSocket v5 control, live transparent HUD overlay, Privacy Shield, focus sprints, clips, and stream recaps."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{name = "Aither World", email = "dev@aitherium.com"}]
+license = {text = "MIT"}
+dependencies = []
+
+[project.optional-dependencies]
+discord = ["awdiscord>=0.6.0"]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+awstream = "awstream.cli:main"
+
+[project.urls]
+Homepage = "https://aitherium.github.io/awstream/"
+Repository = "https://github.com/Aitherium/awstream"
+Documentation = "https://aitherium.github.io/awstream/"
+Issues = "https://github.com/Aitherium/awstream/issues"
+
+[tool.setuptools]
+packages = ["awstream"]

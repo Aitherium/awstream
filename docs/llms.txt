@@ -1,0 +1,30 @@
+# awstream
+
+> Dual-stream producer for YouTube Live and Discord Voice with OBS control and a live 1080p Browser Source HUD.
+
+Live-streaming a coding or agent session splits state across OBS scenes, a YouTube stream dashboard, a music player and a Discord voice room. Switching scenes, triggering a privacy shield, showing the current task and track, or clipping a highlight all become manual clicks that interrupt the work.
+
+## Install
+
+```
+pip install awstream
+```
+
+## Use it in 30 seconds
+
+Serve a transparent 1920x1080 Browser Source overlay on localhost, control OBS scenes and privacy shield over OBS WebSocket v5, and record timestamped focus and highlight markers into a post-stream recap.
+
+## Composes with
+
+- [awdiscord](https://aitherium.github.io/awdiscord/) — Put any agent on Discord as a real bot, with an operator in the loop.
+- [awvoice](https://aitherium.github.io/awvoice/) — Hear and speak — transcribe audio, synthesize a voice.
+- [awdk](https://aitherium.github.io/awdk/) — Build AI agent fleets — 3 lines, any backend, local or cloud.
+- [awdesk](https://aitherium.github.io/awdesk/) — Aither World Desk -- the desktop body of AitherOS Online: tray, avatars, decision cards, the Living Desktop as an overlay.
+
+## Where it lives
+
+- Repo: https://github.com/Aitherium/awstream
+- Docs: https://aitherium.github.io/awstream/
+- Manifest (keys + the one-line adoption story): https://aitherium.github.io/awstream/aither-manifest.json
+
+Everything Aitherium, in one file for agents: https://aitherium.com/llms.txt

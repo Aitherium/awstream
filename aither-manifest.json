@@ -1,0 +1,19 @@
+{
+  "schemaVersion": "1",
+  "name": "awstream",
+  "description": "Dual-stream producer for YouTube Live and Discord Voice with OBS control and a live 1080p Browser Source HUD.",
+  "url": "https://aitherium.github.io/awstream/",
+  "repository": "https://github.com/Aitherium/awstream",
+  "kind": "tool",
+  "status": "public",
+  "adopt": "Serve a transparent 1920x1080 Browser Source overlay on localhost, control OBS scenes and privacy shield over OBS WebSocket v5, and record timestamped focus and highlight markers into a post-stream recap.",
+  "pairs_with": [
+    "awdiscord",
+    "awvoice",
+    "awdk",
+    "awdesk"
+  ],
+  "includes": [],
+  "speaks_to": null,
+  "generated_at": "2026-12-29T19:59:40Z"
+}
