@@ -1,7 +1,9 @@
 """Persistent producer state for a dual-stream (YouTube Live + Discord)."""
 from __future__ import annotations
 
+import contextlib
 import json
+import math
 import os
 import secrets
 import threading
@@ -131,9 +133,14 @@ class StreamStore:
     def _save(self) -> None:
         self._session.updated_at = time.time()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(json.dumps(asdict(self._session), indent=2), encoding="utf-8")
-        os.replace(tmp, self.path)
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps(asdict(self._session), indent=2), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            raise
 
     def get(self) -> StreamSession:
         with self._lock:
@@ -203,7 +210,10 @@ class StreamStore:
     def start_sprint(self, minutes: float, label: str = "Focus Sprint") -> StreamSession:
         with self._lock:
             s = self._session
-            mins = max(1.0, min(180.0, float(minutes or 25.0)))
+            raw = float(minutes or 25.0)
+            if not math.isfinite(raw):
+                raw = 25.0
+            mins = max(1.0, min(180.0, raw))
             s.timer_label = (label or "Focus Sprint").strip()[:48]
             s.timer_ends_at = time.time() + mins * 60.0
             self._save()

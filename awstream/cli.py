@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -51,7 +52,7 @@ def main(argv=None) -> int:
     p_setup.add_argument("--youtube-key", default="", help="YouTube Live stream key (never printed)")
 
     p_hud = sub.add_parser("hud", help="Run the 1920x1080 transparent Stream HUD + Producer Control server")
-    p_hud.add_argument("--host", default="0.0.0.0")
+    p_hud.add_argument("--host", default=os.getenv("AWSTREAM_HUD_HOST", "127.0.0.1"))
     p_hud.add_argument("--port", type=int, default=DEFAULT_HUD_PORT)
     p_hud.add_argument("--no-dj-poll", action="store_true")
 

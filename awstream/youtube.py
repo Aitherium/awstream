@@ -12,17 +12,32 @@ from typing import Any, Dict, List, Tuple
 YOUTUBE_RTMPS_PRIMARY = "rtmps://a.rtmps.youtube.com/live2"
 YOUTUBE_RTMPS_BACKUP = "rtmps://b.rtmps.youtube.com/live2?backup=1"
 
-_YT_ID = re.compile(
-    r"(?:youtube\.com/(?:watch\?v=|live/|shorts/)|youtu\.be/)([A-Za-z0-9_-]{11})"
-)
+_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_YT_PATH_RE = re.compile(r"^/(?:live|shorts|embed|v)/([A-Za-z0-9_-]{11})(?:/|$)")
+_KEY_PARAM_RE = re.compile(r"([?&]key=)[^&\s]+")
 
 
 def extract_video_id(url_or_id: str) -> str:
     raw = (url_or_id or "").strip()
-    if re.fullmatch(r"[A-Za-z0-9_-]{11}", raw):
+    if not raw:
+        return ""
+    if _YT_ID_RE.fullmatch(raw):
         return raw
-    m = _YT_ID.search(raw)
-    return m.group(1) if m else ""
+    candidate = raw if "://" in raw else f"https://{raw}"
+    parsed = urllib.parse.urlparse(candidate)
+    host = (parsed.hostname or "").lower().removeprefix("www.").removeprefix("m.")
+    if host == "youtu.be":
+        seg = parsed.path.lstrip("/").split("/", 1)[0]
+        return seg if _YT_ID_RE.fullmatch(seg) else ""
+    if host in ("youtube.com", "youtube-nocookie.com"):
+        if parsed.path.rstrip("/") == "/watch":
+            vals = urllib.parse.parse_qs(parsed.query).get("v") or []
+            if vals and _YT_ID_RE.fullmatch(vals[0]):
+                return vals[0]
+        m = _YT_PATH_RE.match(parsed.path)
+        if m:
+            return m.group(1)
+    return ""
 
 
 def normalize_youtube_url(url_or_id: str) -> str:
@@ -45,11 +60,17 @@ class YouTubeChatPoller:
     def configured(self) -> bool:
         return bool(self.video_id and self.api_key)
 
-    def _get(self, path: str, params: Dict[str, str]) -> Dict[str, Any]:
+    def _get(self, path: str, params: dict[str, str]) -> dict[str, Any]:
         q = urllib.parse.urlencode({**params, "key": self.api_key})
         url = f"https://www.googleapis.com/youtube/v3/{path}?{q}"
-        with urllib.request.urlopen(url, timeout=10) as resp:
-            return json.loads(resp.read().decode("utf-8") or "{}")
+        try:
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                return json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"YouTube API {path} returned HTTP {exc.code}") from None
+        except (urllib.error.URLError, OSError) as exc:
+            reason = _KEY_PARAM_RE.sub(r"\1<redacted>", str(getattr(exc, "reason", exc)))
+            raise RuntimeError(f"YouTube API {path} unreachable: {reason}") from None
 
     def resolve_chat_id(self) -> str:
         if not self.configured:

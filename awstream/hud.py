@@ -6,15 +6,15 @@ with zero manual reconfiguration.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import re
 import subprocess
 import threading
-import time
-import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Optional
+from typing import Any
 
 from awstream.producer import StreamProducer
 from awstream.state import StreamStore
@@ -347,11 +347,13 @@ refresh(); setInterval(refresh, 2000);
 """
 
 
-def _poll_awdiscord_dj(container: str = "") -> Optional[Dict[str, Any]]:
+def _poll_awdiscord_dj(container: str = "") -> dict[str, Any] | None:
     """Best-effort read of Aither's live Voice DJ Now Playing state."""
     container = (container or os.getenv("AWSTREAM_DISCORD_CONTAINER") or "awdiscord").strip()
     url = (os.getenv("AWDISCORD_INBOX_URL") or "").strip().rstrip("/")
     token = (os.getenv("AWDISCORD_INBOX_TOKEN") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", container):
+        return None
     try:
         if not url:
             ip = subprocess.check_output(
@@ -366,7 +368,7 @@ def _poll_awdiscord_dj(container: str = "") -> Optional[Dict[str, Any]]:
                 ["podman", "exec", container, "printenv", "AWDISCORD_INBOX_TOKEN"],
                 timeout=3, stderr=subprocess.DEVNULL,
             ).decode().strip()
-        if not (url and token):
+        if not (url and token) or not url.startswith(("http://", "https://")):
             return None
         req = urllib.request.Request(
             url + "/voice/dj/status",
@@ -383,24 +385,37 @@ def _poll_awdiscord_dj(container: str = "") -> Optional[Dict[str, Any]]:
         return None
 
 
+class _HudServer(ThreadingHTTPServer):
+    def __init__(self, server_address, handler_cls, stop_event: threading.Event) -> None:
+        self._stop_event = stop_event
+        super().__init__(server_address, handler_cls)
+
+    def server_close(self) -> None:
+        self._stop_event.set()
+        super().server_close()
+
+
 def create_hud_server(
-    host: str = "0.0.0.0",
+    host: str = "127.0.0.1",
     port: int = DEFAULT_HUD_PORT,
-    store: Optional[StreamStore] = None,
-    producer: Optional[StreamProducer] = None,
+    store: StreamStore | None = None,
+    producer: StreamProducer | None = None,
     poll_dj: bool = True,
+    token: str = "",
 ) -> ThreadingHTTPServer:
     """Create the Stream HUD HTTP server (serves ``/overlay``, ``/control``, ``/api/*``)."""
-    st = store or StreamStore()
+    st = store or (producer.store if producer is not None else StreamStore())
     prod = producer or StreamProducer(store=st)
+    auth_token = (token or os.getenv("AWSTREAM_HUD_TOKEN") or "").strip()
+    stop_event = threading.Event()
 
     if poll_dj:
         def _dj_loop() -> None:
-            while True:
+            while not stop_event.is_set():
                 info = _poll_awdiscord_dj()
                 if info is not None:
                     st.set_now_playing(info)
-                time.sleep(3.0)
+                stop_event.wait(3.0)
 
         threading.Thread(target=_dj_loop, name="awstream-dj-poll", daemon=True).start()
 
@@ -415,6 +430,15 @@ def create_hud_server(
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
+
+        def _authorized(self) -> bool:
+            if not auth_token:
+                return True
+            hdr = (self.headers.get("Authorization") or "").strip()
+            candidate = hdr[7:].strip() if hdr.lower().startswith("bearer ") else ""
+            if not candidate:
+                candidate = (self.headers.get("X-AWStream-Token") or "").strip()
+            return bool(candidate) and hmac.compare_digest(candidate, auth_token)
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
@@ -435,13 +459,25 @@ def create_hud_server(
             if path != "/api/action":
                 self._send(404, b'{"error":"not found"}', "application/json")
                 return
+            if not self._authorized():
+                self._send(401, b'{"error":"unauthorized"}', "application/json")
+                return
             try:
                 n = int(self.headers.get("Content-Length", "0"))
             except ValueError:
-                n = 0
-            raw = self.rfile.read(min(n, 65536))
+                self._send(400, b'{"error":"invalid Content-Length"}', "application/json")
+                return
+            if n < 0:
+                self._send(400, b'{"error":"invalid Content-Length"}', "application/json")
+                return
+            if n > 65536:
+                self._send(413, b'{"error":"payload too large"}', "application/json")
+                return
+            raw = self.rfile.read(n) if n else b""
             try:
                 body = json.loads(raw or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("JSON body must be an object")
                 action = str(body.get("action") or "").strip().lower()
                 if action == "start":
                     out = prod.start(
@@ -486,4 +522,4 @@ def create_hud_server(
                 err = json.dumps({"error": str(exc)[:200]}).encode("utf-8")
                 self._send(400, err, "application/json")
 
-    return ThreadingHTTPServer((host, int(port)), Handler)
+    return _HudServer((host, int(port)), Handler, stop_event)
