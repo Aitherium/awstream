@@ -109,17 +109,31 @@ def obs_auth_response(password: str, salt: str, challenge: str) -> str:
     ).decode("ascii")
 
 
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_MAX_HANDSHAKE_BYTES = 65536
+_MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024
+
+
 class _SimpleWS:
     """Minimal RFC 6455 text-frame client over blocking TCP socket."""
 
     def __init__(self, host: str, port: int, timeout: float = 4.0) -> None:
+        if "\r" in host or "\n" in host:
+            raise OBSError(f"invalid OBS host: {host!r}")
         self._sock = socket.create_connection((host, port), timeout=timeout)
         self._sock.settimeout(timeout)
         self._buf = bytearray()
-        self._handshake(host, port)
+        try:
+            self._handshake(host, port)
+        except Exception:
+            self.close()
+            raise
 
     def _handshake(self, host: str, port: int) -> None:
         key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
         req = (
             f"GET / HTTP/1.1\r\n"
             f"Host: {host}:{port}\r\n"
@@ -134,11 +148,24 @@ class _SimpleWS:
             if not chunk:
                 raise OBSError("OBS WebSocket closed during handshake")
             self._buf.extend(chunk)
+            if len(self._buf) > _MAX_HANDSHAKE_BYTES:
+                raise OBSError("OBS WebSocket handshake header too large")
         idx = self._buf.index(b"\r\n\r\n")
         header = bytes(self._buf[:idx]).decode("latin1")
         del self._buf[:idx + 4]
-        if "101" not in header.splitlines()[0]:
-            raise OBSError("OBS WebSocket handshake rejected: " + header.splitlines()[0][:80])
+        lines = header.splitlines()
+        status_line = lines[0] if lines else ""
+        parts = status_line.split(" ", 2)
+        if len(parts) < 2 or not parts[0].upper().startswith("HTTP/1.") or parts[1] != "101":
+            raise OBSError("OBS WebSocket handshake rejected: " + status_line[:80])
+        hdrs: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                hdrs[k.strip().lower()] = v.strip()
+        accept = hdrs.get("sec-websocket-accept")
+        if accept is not None and accept != expected_accept:
+            raise OBSError("OBS WebSocket handshake failed Sec-WebSocket-Accept verification")
 
     def _recv_exact(self, n: int) -> bytes:
         while len(self._buf) < n:
@@ -167,8 +194,11 @@ class _SimpleWS:
         self._sock.sendall(bytes(head) + mask + masked)
 
     def recv_text(self) -> str:
+        fragments: list[bytes] = []
+        total_len = 0
         while True:
             b1, b2 = self._recv_exact(2)
+            fin = bool(b1 & 0x80)
             opcode = b1 & 0x0F
             masked = bool(b2 & 0x80)
             length = b2 & 0x7F
@@ -176,22 +206,35 @@ class _SimpleWS:
                 length = struct.unpack("!H", self._recv_exact(2))[0]
             elif length == 127:
                 length = struct.unpack("!Q", self._recv_exact(8))[0]
+            if length > _MAX_WS_MESSAGE_BYTES or total_len + length > _MAX_WS_MESSAGE_BYTES:
+                raise OBSError("OBS WebSocket message exceeds maximum allowed size")
             mask = self._recv_exact(4) if masked else b""
             data = self._recv_exact(length)
             if masked:
                 data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
             if opcode == 0x8:
                 raise OBSError("OBS WebSocket closed by server")
-            if opcode == 0x9:  # ping -> pong
+            if opcode == 0x9:  # ping -> pong (may arrive interleaved between fragments)
                 self._send_pong(data)
                 continue
+            if opcode == 0xA:  # unsolicited pong
+                continue
             if opcode in (0x1, 0x2):
-                return data.decode("utf-8", "replace")
+                fragments = [data]
+                total_len = len(data)
+                if fin:
+                    return data.decode("utf-8", "replace")
+            elif opcode == 0x0 and fragments:
+                fragments.append(data)
+                total_len += len(data)
+                if fin:
+                    return b"".join(fragments).decode("utf-8", "replace")
 
     def _send_pong(self, payload: bytes) -> None:
+        body = payload[:125]
         mask = secrets.token_bytes(4)
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        self._sock.sendall(bytes([0x8A, 0x80 | len(payload)]) + mask + masked)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(body))
+        self._sock.sendall(bytes([0x8A, 0x80 | len(body)]) + mask + masked)
 
     def close(self) -> None:
         try:
@@ -207,7 +250,7 @@ class OBSClient:
         self,
         host: str = "",
         port: int = 0,
-        password: Optional[str] = None,
+        password: str | None = None,
         timeout: float = 4.0,
     ) -> None:
         cfg = discover_obs_config()
@@ -215,33 +258,37 @@ class OBSClient:
         self.port = int(port or cfg["port"])
         self.password = cfg["password"] if password is None else password
         self.timeout = timeout
-        self._ws: Optional[_SimpleWS] = None
+        self._ws: _SimpleWS | None = None
 
-    def connect(self) -> "OBSClient":
+    def connect(self) -> OBSClient:
         try:
             ws = _SimpleWS(self.host, self.port, timeout=self.timeout)
         except OSError as exc:
             raise OBSError(f"cannot reach OBS WebSocket at {self.host}:{self.port} ({exc})") from exc
         self._ws = ws
-        hello = json.loads(ws.recv_text())
-        if hello.get("op") != 0:
+        try:
+            hello = json.loads(ws.recv_text())
+            if not isinstance(hello, dict) or hello.get("op") != 0:
+                raise OBSError("unexpected OBS hello opcode")
+            d = hello.get("d") or {}
+            ident: dict[str, Any] = {"rpcVersion": int(d.get("rpcVersion") or 1), "eventSubscriptions": 0}
+            auth = d.get("authentication")
+            if auth:
+                if not self.password:
+                    raise OBSError("OBS WebSocket requires a password (set AWSTREAM_OBS_PASSWORD)")
+                ident["authentication"] = obs_auth_response(
+                    self.password, str(auth.get("salt") or ""), str(auth.get("challenge") or ""),
+                )
+            ws.send_text(json.dumps({"op": 1, "d": ident}))
+            reply = json.loads(ws.recv_text())
+            if not isinstance(reply, dict) or reply.get("op") != 2:
+                raise OBSError("OBS WebSocket authentication failed")
+        except OBSError:
             self.close()
-            raise OBSError("unexpected OBS hello opcode")
-        d = hello.get("d") or {}
-        ident: Dict[str, Any] = {"rpcVersion": int(d.get("rpcVersion") or 1), "eventSubscriptions": 0}
-        auth = d.get("authentication")
-        if auth:
-            if not self.password:
-                self.close()
-                raise OBSError("OBS WebSocket requires a password (set AWSTREAM_OBS_PASSWORD)")
-            ident["authentication"] = obs_auth_response(
-                self.password, str(auth.get("salt") or ""), str(auth.get("challenge") or ""),
-            )
-        ws.send_text(json.dumps({"op": 1, "d": ident}))
-        reply = json.loads(ws.recv_text())
-        if reply.get("op") != 2:
+            raise
+        except (OSError, ValueError, TypeError) as exc:
             self.close()
-            raise OBSError("OBS WebSocket authentication failed")
+            raise OBSError(f"OBS WebSocket handshake error: {exc}") from exc
         return self
 
     def close(self) -> None:
@@ -249,34 +296,40 @@ class OBSClient:
             self._ws.close()
             self._ws = None
 
-    def __enter__(self) -> "OBSClient":
+    def __enter__(self) -> OBSClient:
         return self.connect()
 
     def __exit__(self, *a) -> None:
         self.close()
 
-    def call(self, request_type: str, data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def call(self, request_type: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
         if self._ws is None:
             self.connect()
         assert self._ws is not None
         req_id = "aw_" + secrets.token_hex(6)
-        payload: Dict[str, Any] = {"requestType": request_type, "requestId": req_id}
+        payload: dict[str, Any] = {"requestType": request_type, "requestId": req_id}
         if data:
             payload["requestData"] = data
-        self._ws.send_text(json.dumps({"op": 6, "d": payload}))
-        while True:
-            msg = json.loads(self._ws.recv_text())
-            if msg.get("op") != 7:
-                continue
-            d = msg.get("d") or {}
-            if d.get("requestId") != req_id:
-                continue
-            status = d.get("requestStatus") or {}
-            if not status.get("result", False):
-                code = status.get("code")
-                comment = status.get("comment") or "OBS request failed"
-                raise OBSError(f"{request_type} failed (code {code}): {comment}")
-            return d.get("responseData") or {}
+        try:
+            self._ws.send_text(json.dumps({"op": 6, "d": payload}))
+            while True:
+                msg = json.loads(self._ws.recv_text())
+                if not isinstance(msg, dict) or msg.get("op") != 7:
+                    continue
+                d = msg.get("d") or {}
+                if d.get("requestId") != req_id:
+                    continue
+                status = d.get("requestStatus") or {}
+                if not status.get("result", False):
+                    code = status.get("code")
+                    comment = status.get("comment") or "OBS request failed"
+                    raise OBSError(f"{request_type} failed (code {code}): {comment}")
+                return d.get("responseData") or {}
+        except OBSError:
+            raise
+        except (OSError, ValueError, TypeError) as exc:
+            self.close()
+            raise OBSError(f"{request_type} transport failed: {exc}") from exc
 
     # -- High-level producer controls ----------------------------------------
     def version(self) -> Dict[str, Any]:
